@@ -1,0 +1,154 @@
+# =========================
+# ZINATRENDS CLOUD SETUP
+# =========================
+# 1️⃣ requirements.txt
+# -------------------------
+playwright==1.47.2
+requests>=2.31.0
+# =========================
+# 2️⃣ .github/workflows/zinatrends.yml
+# -------------------------
+name: ZinaTrends Daily
+on:
+  schedule:
+    - cron: "45 6 * * *"   # 07:45 Lagos time
+  workflow_dispatch: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+      - name: Run ZinaTrends
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ZINATIKTOK_MIN_LIKES: "10000"
+          ZINATIKTOK_TOP_N: "20"
+          ZINAMETA_COUNTRY: "GB"
+          ZINAMETA_QUERY: "beauty"
+          ZINAMETA_TOP_N: "20"
+        run: python run_all_cloud.py
+# =========================
+# 3️⃣ run_all_cloud.py
+# -------------------------
+#!/usr/bin/env python3
+import os, re, csv, asyncio, tempfile
+from datetime import datetime
+from urllib.parse import quote_plus
+import requests
+from playwright.async_api import async_playwright
+def now_date(): return datetime.utcnow().strftime("%Y-%m-%d")
+def to_int_like(s): 
+    if not s: return 0
+    s=s.strip().upper().replace(",",""); m=re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMW]?)$",s)
+    if m:
+        v=float(m.group(1)); suf=m.group(2)
+        return int(v*(1000 if suf=="K" else 1_000_000 if suf=="M" else 10_000 if suf=="W" else 1))
+    digs=re.findall(r"\d+",s); return int("".join(digs)) if digs else 0
+def alibaba_link(q): return f"https://www.alibaba.com/trade/search?SearchText={quote_plus(q)}"
+def ali1688_link(q): return f"https://s.1688.com/selloffer/offer_search.htm?keywords={quote_plus(q)}"
+def telegram_send_text(t,c,txt): requests.post(f"https://api.telegram.org/bot{t}/sendMessage",data={"chat_id":c,"text":txt})
+def telegram_send_doc(t,c,fpath,cap=""): 
+    with open(fpath,"rb") as f: requests.post(f"https://api.telegram.org/bot{t}/sendDocument",data={"chat_id":c,"caption":cap},files={"document":f})
+async def scrape_tiktok(p,min_likes,top_n):
+    URL="https://ads.tiktok.com/business/creativecenter/inspiration/topads/pc/en"
+    b=await p.chromium.launch(headless=True,args=["--no-sandbox","--disable-dev-shm-usage"]); pg=await b.new_page()
+    await pg.goto(URL,timeout=120000); await pg.wait_for_timeout(5000)
+    for _ in range(12): await pg.mouse.wheel(0,2000); await pg.wait_for_timeout(1000)
+    rows=[]; seen=set()
+    for c in await pg.locator("div:has-text('Likes'),div:has-text('Like')").all():
+        try:
+            txt=await c.inner_text(); 
+            if "Like" not in txt: continue
+            block=re.sub(r"\s+"," ",txt); 
+            if len(block)<40 or block in seen: continue
+            seen.add(block); lines=[x.strip() for x in txt.splitlines() if x.strip()]
+            title=(lines[0] if lines else "Viral Product")[:150]; likes=0; duration=""
+            for l in lines:
+                if "Like" in l: likes=max(likes,to_int_like(l))
+                m=re.search(r"(\d+)\s*s(ec)?",l,re.I)
+                if m: duration=m.group(1)
+            if likes<min_likes: continue
+            rows.append({"date":now_date(),"platform":"TikTok","product":title,"advertiser":"","likes":str(likes),"duration_sec":duration,"region":"","category":"","country":"","query":"","ad_url":URL,"alibaba_link":alibaba_link(title),"ali1688_link":ali1688_link(title)})
+        except: continue
+    await b.close(); rows.sort(key=lambda r:int(r["likes"]),reverse=True); return rows[:top_n]
+async def scrape_meta(p,country,query,top_n):
+    URL=f"https://www.facebook.com/ads/library/?active_status=all&ad_type=all&country={country}&q={quote_plus(query)}"
+    b=await p.chromium.launch(headless=True,args=["--no-sandbox","--disable-dev-shm-usage"]); pg=await b.new_page()
+    await pg.goto(URL,timeout=120000)
+    try: await pg.get_by_role("button",name=re.compile("Accept|Allow all",re.I)).first.click(timeout=4000)
+    except: pass
+    await pg.wait_for_timeout(4000)
+    for _ in range(12): await pg.mouse.wheel(0,2000); await pg.wait_for_timeout(900)
+    rows=[]; seen=set()
+    for c in await pg.locator("div:has-text('Sponsored')").all():
+        try:
+            txt=await c.inner_text(); block=re.sub(r"\s+"," ",txt)
+            if len(block)<40 or block in seen: continue
+            seen.add(block); lines=[x.strip() for x in txt.splitlines() if x.strip()]
+            advertiser=lines[0] if lines else ""; primary=""
+            for l in lines:
+                if "Sponsored" not in l and len(l)>30: primary=l; break
+            product=(primary or advertiser or "Product")[:150]
+            rows.append({"date":now_date(),"platform":"Meta","product":product,"advertiser":advertiser[:120],"likes":"","duration_sec":"","region":"","category":"","country":country,"query":query,"ad_url":URL,"alibaba_link":alibaba_link(product),"ali1688_link":ali1688_link(product)})
+            if len(rows)>=top_n: break
+        except: continue
+    await b.close(); return rows
+def to_int(x): 
+    try: return int(x)
+    except: return 0
+def score_item(r,med,p90,plats):
+    likes=to_int(r.get("likes","0"))
+    if likes<=0: s=10
+    else:
+        if likes<=med: s=25*(likes/(med+1e-6))
+        else: s=25+35*((likes-med)/max(p90-med,1))
+        s=max(0,min(60,s))
+    cross=15 if "|" in plats else 0
+    text=(r.get("product","")+r.get("advertiser","")).lower()
+    good=["portable","mini","wireless","usb","smart","led","beauty","kitchen","car","phone"]
+    bad=["sofa","wardrobe","generator","washing","mattress"]
+    kwb=min(10,sum(1 for k in good if k in text)*3)
+    bulky=-15 if any(k in text for k in bad) else 0
+    score=s+cross+kwb+bulky; return max(0,min(100,round(score,1)))
+def band(sc): return "HIGH" if sc>=70 else "MEDIUM" if sc>=50 else "LOW"
+async def main():
+    env=os.getenv; tok=env("TELEGRAM_BOT_TOKEN"); chat=env("TELEGRAM_CHAT_ID")
+    if not tok or not chat: raise SystemExit("Missing Telegram creds")
+    minlikes=int(env("ZINATIKTOK_MIN_LIKES","10000")); top_tt=int(env("ZINATIKTOK_TOP_N","20"))
+    ctry=env("ZINAMETA_COUNTRY","GB"); query=env("ZINAMETA_QUERY","beauty"); top_meta=int(env("ZINAMETA_TOP_N","20"))
+    async with async_playwright() as p:
+        tt=await scrape_tiktok(p,minlikes,top_tt); meta=await scrape_meta(p,ctry,query,top_meta)
+    allr=tt+meta; idx={}; 
+    for r in allr:
+        key=(r["product"].lower(),r["advertiser"].lower())
+        if key not in idx: r["_platforms_concat"]=r["platform"]; idx[key]=r
+        else:
+            e=idx[key]; e["likes"]=str(max(to_int(e["likes"]),to_int(r["likes"])))
+            e["_platforms_concat"]= "|".join(set(e["_platforms_concat"].split("|")+[r["platform"]]))
+    merged=list(idx.values()); likes=[to_int(x["likes"]) for x in merged if to_int(x["likes"])>0]
+    med=likes[len(likes)//2] if likes else 0; p90=likes[max(0,int(0.9*(len(likes)-1)))] if likes else 1
+    for r in merged: sc=score_item(r,med,p90,r.get("_platforms_concat","")); r["confidence_score"]=str(int(sc)); r["confidence_band"]=band(sc)
+    merged.sort(key=lambda x:(-int(x["confidence_score"]),-to_int(x["likes"])))
+    with tempfile.TemporaryDirectory() as td:
+        f=os.path.join(td,"picks.csv")
+        hdr=["date","platform","product","advertiser","likes","confidence_score","confidence_band"]
+        with open(f,"w",newline="",encoding="utf-8") as fh: 
+            w=csv.DictWriter(fh,fieldnames=hdr); w.writeheader(); [w.writerow({k:r.get(k,"") for k in hdr}) for r in merged]
+        lines=[f"🤖 ZinaTrends — AI Confidence Picks ({now_date()})",""]
+        for i,r in enumerate(merged[:10],1):
+            lines.append(f"{i}) {r['product']} — {r['confidence_score']}/100 {r['confidence_band']}")
+        lines.append("📎 picks.csv attached.")
+        telegram_send_text(tok,chat,"\n".join(lines)); telegram_send_doc(tok,chat,f,"ZinaTrends picks.csv")
+if __name__=="__main__": asyncio.run(main())
+# =========================
